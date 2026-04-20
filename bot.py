@@ -1,6 +1,8 @@
 import time
+from datetime import datetime, timezone
 import pandas as pd
-from utils import BinanceClient, TelegramNotifier, logger, get_georgia_time
+# Видалили get_georgia_time звідси:
+from utils import BinanceClient, TelegramNotifier, logger 
 
 SYMBOL = "BTC/USDT"
 
