@@ -51,6 +51,57 @@ class BinanceClient:
             logger.warning(f"Помилка з'єднання з Binance ({timeframe}): {e}. Повторна спроба...")
             raise
 
-def get_georgia_time():
-    """Повертає поточний час у часовому поясі Батумі/Тбілісі (UTC+4)"""
-    return datetime.now(timezone.utc) + timedelta(hours=4)
+# utils.py
+
+# ... (твої існуючі TelegramNotifier та BinanceClient) ...
+
+def is_swing_high(df: pd.DataFrame, i: int, order: int = 3) -> bool:
+    if i < order or i >= len(df) - order: return False
+    pivot = df.iloc[i]['high']
+    return (all(df.iloc[j]['high'] < pivot for j in range(i - order, i)) and
+            all(df.iloc[j + 1]['high'] < pivot for j in range(i, i + order)))
+
+def is_swing_low(df: pd.DataFrame, i: int, order: int = 3) -> bool:
+    if i < order or i >= len(df) - order: return False
+    pivot = df.iloc[i]['low']
+    return (all(df.iloc[j]['low'] > pivot for j in range(i - order, i)) and
+            all(df.iloc[j + 1]['low'] > pivot for j in range(i, i + order)))
+
+def find_fvgs(df: pd.DataFrame) -> list:
+    fvgs = []
+    for i in range(2, len(df)):
+        # Bullish FVG
+        if df.iloc[i-2]['high'] < df.iloc[i]['low']:
+            fvgs.append({'type': 'bullish', 'top': df.iloc[i]['low'], 'bottom': df.iloc[i-2]['high']})
+        # Bearish FVG
+        if df.iloc[i-2]['low'] > df.iloc[i]['high']:
+            fvgs.append({'type': 'bearish', 'top': df.iloc[i-2]['low'], 'bottom': df.iloc[i]['high']})
+    return fvgs
+
+def detect_sweep_and_mss(df: pd.DataFrame, s_high: float, s_low: float, bias: str):
+    """Ядро стратегії: Sweep -> MSS -> FVG"""
+    if len(df) < 15: return None
+    
+    last = df.iloc[-1]
+    # 1. Перевірка на Sweep (останні 5 свічок)
+    recent = df.tail(5)
+    swept_low = any(recent['low'] < s_low)
+    swept_high = any(recent['high'] > s_high)
+
+    # 2. Пошук MSS (Market Structure Shift)
+    if swept_low and bias == "BULLISH":
+        for i in range(len(df)-2, len(df)-15, -1):
+            if is_swing_high(df, i):
+                if last['close'] > df.iloc[i]['high']: # MSS
+                    fvgs = find_fvgs(df.tail(6))
+                    if any(f['type'] == 'bullish' for f in fvgs):
+                        return {"dir": "LONG", "sl": recent['low'].min(), "tp_target": s_high}
+
+    if swept_high and bias == "BEARISH":
+        for i in range(len(df)-2, len(df)-15, -1):
+            if is_swing_low(df, i):
+                if last['close'] < df.iloc[i]['low']: # MSS
+                    fvgs = find_fvgs(df.tail(6))
+                    if any(f['type'] == 'bearish' for f in fvgs):
+                        return {"dir": "SHORT", "sl": recent['high'].max(), "tp_target": s_low}
+    return None

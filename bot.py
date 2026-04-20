@@ -23,114 +23,83 @@ class SMCStrategy:
         bias = "BULLISH" if last_close > last_ema else "BEARISH"
         return bias
 
+    # bot.py -> всередині класу SMCStrategy
+
     def map_liquidity(self):
-        """Знаходить максимуми та мінімуми з 00:00 до 18:00 (GET) поточного дня"""
+        """Знаходить ліквідність з 00:00 UTC до 14:00 UTC (початок активності)"""
         df = self.client.get_ohlcv(SYMBOL, '30m', limit=100)
         
-        # Переводимо час датафрейму в UTC+4 для зручності фільтрації
-        df['get_time'] = df['datetime'] + pd.Timedelta(hours=4)
+        # Використовуємо чистий UTC
+        now_utc = datetime.now(timezone.utc)
+        today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
         
-        # Беремо свічки тільки за сьогоднішній день до 18:00
-        today_date = get_georgia_time().date()
-        mask = (df['get_time'].dt.date == today_date) & (df['get_time'].dt.hour < 18)
+        # Фільтруємо свічки від 00:00 до 14:00 UTC
+        mask = (df['datetime'] >= today_start) & (df['datetime'].dt.hour < 14)
         session_df = df.loc[mask]
 
         if not session_df.empty:
             self.session_high = session_df['high'].max()
             self.session_low = session_df['low'].min()
-            logger.info(f"📊 Ліквідність оновлено | High: {self.session_high:.2f} | Low: {self.session_low:.2f}")
+            logger.info(f"📊 Рівні UTC оновлено | High: {self.session_high} | Low: {self.session_low}")
 
     def detect_setup(self):
-        """Шукає Sweep -> MSS -> FVG на M5"""
-        df = self.client.get_ohlcv(SYMBOL, '5m', limit=20)
+        """Викликає нову логіку з utils"""
+        df = self.client.get_ohlcv(SYMBOL, '5m', limit=50)
         
-        last = df.iloc[-1]
-        prev1 = df.iloc[-2]
-        prev2 = df.iloc[-3]
-        prev3 = df.iloc[-4]
-
-        # 1. Пошук маніпуляції (Sweep)
-        swept_low = prev2['low'] < self.session_low and prev2['close'] > self.session_low
-        swept_high = prev2['high'] > self.session_high and prev2['close'] < self.session_high
-
-        # 2. Пошук FVG (Imbalance) між prev3 та prev1
-        bullish_fvg = prev3['high'] < prev1['low']
-        bearish_fvg = prev3['low'] > prev1['high']
-
-        # Сетап LONG (Після зняття лоу і формування бичачого FVG)
-        if swept_low and bullish_fvg and self.bias == "BULLISH":
-            entry = prev1['low'] # Вхід на тесті FVG
-            sl = prev2['low']    # Стоп за локальний мінімум маніпуляції
-            tp = entry + ((entry - sl) * 2) # Мінімальний RR 1:2
+        # Викликаємо функцію, яку ми додали в utils
+        import utils 
+        setup = utils.detect_sweep_and_mss(df, self.session_high, self.session_low, self.bias)
+        
+        if setup:
+            entry = df.iloc[-1]['close']
+            sl = setup['sl']
+            # Розрахунок TP з мінімальним RR 1:2
+            tp = entry + (abs(entry - sl) * 2) if setup['dir'] == "LONG" else entry - (abs(entry - sl) * 2)
             
-            msg = (f"🟢 <b>LONG СИГНАЛ: {SYMBOL}</b>\n"
-                   f"Сценарій: Sweep Session Low + M5 MSS + FVG\n"
-                   f"Entry: {entry:.2f}\n"
-                   f"Stop Loss: {sl:.2f}\n"
-                   f"Take Profit: {tp:.2f}")
+            msg = (f"🔥 <b>{setup['dir']} СИГНАЛ BTC (UTC)</b>\n"
+                   f"Bias: {self.bias}\n"
+                   f"Вхід: {entry:.2f}\n"
+                   f"SL: {sl:.2f}\n"
+                   f"TP: {tp:.2f}")
             self.notifier.send(msg)
-            logger.info(f"Знайдено LONG сетап. Entry: {entry}")
             return True
-
-        # Сетап SHORT (Після зняття хаю і формування ведмежого FVG)
-        if swept_high and bearish_fvg and self.bias == "BEARISH":
-            entry = prev1['high']
-            sl = prev2['high']
-            tp = entry - ((sl - entry) * 2)
-            
-            msg = (f"🔴 <b>SHORT СИГНАЛ: {SYMBOL}</b>\n"
-                   f"Сценарій: Sweep Session High + M5 MSS + FVG\n"
-                   f"Entry: {entry:.2f}\n"
-                   f"Stop Loss: {sl:.2f}\n"
-                   f"Take Profit: {tp:.2f}")
-            self.notifier.send(msg)
-            logger.info(f"Знайдено SHORT сетап. Entry: {entry}")
-            return True
-
         return False
 
-def main():
-    logger.info("🚀 Запуск BTC NY-Session Bot...")
-    bot = SMCStrategy()
-    bot.notifier.send("✅ Бот успішно запущено. Очікування торгової сесії...")
+# bot.py
 
+def main():
+    logger.info("🚀 Запуск BTC UTC Bot (NY Session Strategy)...")
+    bot = SMCStrategy()
+    
     while True:
         try:
-            now_get = get_georgia_time()
-            hour = now_get.hour
+            # Працюємо тільки з UTC
+            now_utc = datetime.now(timezone.utc)
+            hour = now_utc.hour
 
-            # ФАЗА 1: Підготовка (17:00 - 18:00 GET)
-            if hour == 17:
-                logger.info("⏳ Підготовка до сесії. Розрахунок Bias та ліквідності...")
+            # 1. ПІДГОТОВКА: 13:50 - 14:00 UTC (оновлюємо рівні перед відкриттям)
+            if hour == 13 and 50 <= now_utc.minute <= 59:
                 bot.bias = bot.calculate_h4_bias()
                 bot.map_liquidity()
-                logger.info(f"Глобальний тренд H4: {bot.bias}")
-                
-                # Спимо до наступної 5-хвилинки
-                time.sleep(300) 
+                time.sleep(600) # Спимо до 14:00
                 continue
 
-            # ФАЗА 2: Активна торгівля (18:00 - 00:00 GET)
-            elif 18 <= hour <= 23:
-                # Виконуємо аналіз лише якщо M5 свічка щойно закрилася
-                current_minute = now_get.minute
-                if current_minute % 5 == 0:
-                    logger.info(f"🔎 Аналіз ринку... Ціна перевіряється відносно H: {bot.session_high} / L: {bot.session_low}")
+            # 2. АКТИВНА ФАЗА: 14:00 - 20:00 UTC (Нью-Йоркська сесія)
+            elif 14 <= hour < 20:
+                if now_utc.minute % 5 == 0:
                     bot.detect_setup()
-                    
-                    # Спимо хвилину, щоб не дублювати запити на тій самій 5-хвилинці
                     time.sleep(60) 
                 else:
-                    time.sleep(10) # Коротка перевірка часу
+                    time.sleep(10)
             
-            # ФАЗА 3: Сон (00:00 - 17:00 GET)
+            # 3. ПЕРЕРВА
             else:
-                logger.info(f"💤 Поза сесією. Поточний час: {now_get.strftime('%H:%M')}. Очікування 17:00...")
-                time.sleep(1800) # Спимо по 30 хвилин вночі/вранці
+                if now_utc.minute % 30 == 0:
+                    logger.info(f"💤 UTC {now_utc.strftime('%H:%M')} — очікування сесії (14:00 UTC)")
+                time.sleep(60)
 
         except Exception as e:
-            logger.error(f"Критична помилка в циклі: {e}", exc_info=True)
-            bot.notifier.send(f"⚠️ Помилка бота: {e}")
+            logger.error(f"Помилка: {e}")
             time.sleep(60)
 
 if __name__ == "__main__":
